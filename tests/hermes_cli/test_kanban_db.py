@@ -3922,9 +3922,16 @@ def test_dispatch_review_spawns_with_correct_skills(
         t = kb.create_task(conn, title="review me", assignee="alice")
         _set_task_status(conn, t, "review")
         res = kb.dispatch_once(conn, spawn_fn=capture_spawn)
+        dispatched = kb.get_task(conn, t)
+        assert dispatched is not None
+        run_id = dispatched.current_run_id
+        marker = conn.execute(
+            "SELECT requester_required FROM task_runs WHERE id = ?", (run_id,)
+        ).fetchone()
     assert len(res.spawned) == 1
     assert len(spawned_tasks) == 1
     assert spawned_tasks[0].skills == ["sdlc-review"]
+    assert marker is not None and marker["requester_required"] == 1
 
 
 def test_dispatch_review_skips_unassigned(kanban_home):

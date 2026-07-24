@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -93,6 +94,82 @@ def test_private_bootstrap_is_one_use_and_authorizes_exact_live_run(claimed_run)
             frame,
             now=int(time.time()),
         )
+
+
+def test_manual_claim_without_scheduler_requirement_keeps_legacy_lifecycle(
+    claimed_run, monkeypatch
+):
+    conn, db_path, task = claimed_run
+    marker = conn.execute(
+        "SELECT requester_required FROM task_runs WHERE id = ?",
+        (task.current_run_id,),
+    ).fetchone()
+    assert marker is not None and marker["requester_required"] == 0
+    assert requester.run_requires_requester(conn, task.id) is False
+
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task.id)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock or "")
+
+    result = json.loads(
+        kanban_tools._handle_complete({
+            "task_id": task.id,
+            "summary": "manual worker completion",
+        })
+    )
+
+    assert result["task_id"] == task.id
+    completed = kb.get_task(conn, task.id)
+    assert completed is not None and completed.status == "done"
+
+
+def test_legacy_run_schema_migrates_to_non_required_requesters(tmp_path: Path):
+    db_path = tmp_path / "legacy-kanban.db"
+    legacy = sqlite3.connect(db_path)
+    legacy.execute(
+        """
+        CREATE TABLE task_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            profile TEXT,
+            step_key TEXT,
+            status TEXT NOT NULL,
+            claim_lock TEXT,
+            claim_expires INTEGER,
+            worker_pid INTEGER,
+            max_runtime_seconds INTEGER,
+            last_heartbeat_at INTEGER,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER,
+            outcome TEXT,
+            summary TEXT,
+            metadata TEXT,
+            error TEXT
+        )
+        """
+    )
+    legacy.execute(
+        "INSERT INTO task_runs (task_id, status, started_at) "
+        "VALUES ('t_legacy', 'done', 1)"
+    )
+    legacy.commit()
+    legacy.close()
+
+    migrated = kb.connect(db_path=db_path)
+    try:
+        columns = {
+            row["name"] for row in migrated.execute("PRAGMA table_info(task_runs)")
+        }
+        row = migrated.execute(
+            "SELECT requester_required FROM task_runs WHERE task_id = 't_legacy'"
+        ).fetchone()
+    finally:
+        migrated.close()
+
+    assert "requester_required" in columns
+    assert row is not None and row["requester_required"] == 0
 
 
 def test_bootstrap_rejects_expiry_and_binding_substitution(claimed_run):
@@ -440,6 +517,72 @@ def test_default_spawn_real_process_consumes_capability_in_temp_hermes_home(
     }
     row = requester._requester_row(conn, task.current_run_id)
     assert row is not None and row["consumed_at"] is not None
+
+
+def test_dispatch_claim_requires_requester_before_bootstrap_is_prepared(
+    monkeypatch, tmp_path: Path
+):
+    _create_temp_worker_profile(monkeypatch, tmp_path)
+    conn = kb.connect()
+    workspace = tmp_path / "dispatch-workspace"
+    workspace.mkdir()
+    task_id = kb.create_task(
+        conn,
+        title="dispatch pre-mint requester requirement",
+        assignee="worker",
+        workspace_kind="dir",
+        workspace_path=str(workspace),
+    )
+    observed: dict[str, Any] = {}
+
+    def resolve_during_pre_mint(task, *, board=None):
+        assert task.current_run_id is not None
+        observed["capability_before_workspace"] = requester._requester_row(
+            conn, task.current_run_id
+        )
+        observed["requires_requester"] = requester.run_requires_requester(conn, task.id)
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path()))
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", board or "default")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", task.id)
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(task.current_run_id))
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock or "")
+        observed["forged_completion"] = json.loads(
+            kanban_tools._handle_complete({
+                "task_id": task.id,
+                "summary": "forged pre-mint completion",
+            })
+        )
+        return workspace
+
+    def capture_launch(task, resolved_workspace, *, requester_bootstrap=None):
+        observed["bootstrap"] = requester_bootstrap
+        observed["resolved_workspace"] = resolved_workspace
+        return None
+
+    monkeypatch.setattr(kb, "resolve_workspace", resolve_during_pre_mint)
+
+    result = kb.dispatch_once(
+        conn, spawn_fn=capture_launch, max_spawn=1, board="default"
+    )
+
+    assert observed["capability_before_workspace"] is None
+    assert observed["requires_requester"] is True
+    assert set(observed["forged_completion"]) == {"error"}
+    assert (
+        "authenticated requester capability" in observed["forged_completion"]["error"]
+    )
+    assert observed["bootstrap"] is not None
+    assert observed["bootstrap"].task_id == task_id
+    assert observed["resolved_workspace"] == str(workspace)
+    assert [item[0] for item in result.spawned] == [task_id]
+    launched_task = kb.get_task(conn, task_id)
+    assert launched_task is not None and launched_task.status == "running"
+    marker = conn.execute(
+        "SELECT requester_required FROM task_runs WHERE id = ?",
+        (launched_task.current_run_id,),
+    ).fetchone()
+    assert marker is not None and marker["requester_required"] == 1
+    conn.close()
 
 
 def test_dispatch_once_mints_capability_for_actual_launcher_path(

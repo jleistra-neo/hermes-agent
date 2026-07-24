@@ -461,8 +461,15 @@ def run_requires_requester(conn: sqlite3.Connection, task_id: str) -> bool:
         """
         SELECT 1
           FROM tasks t
-          JOIN run_requester_capabilities c ON c.run_id = t.current_run_id
+          JOIN task_runs r ON r.id = t.current_run_id
          WHERE t.id = ?
+           AND (
+               r.requester_required = 1
+               OR EXISTS (
+                   SELECT 1 FROM run_requester_capabilities c
+                    WHERE c.run_id = t.current_run_id
+               )
+           )
         """,
         (str(task_id),),
     ).fetchone()

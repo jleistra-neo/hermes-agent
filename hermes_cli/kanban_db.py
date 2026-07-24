@@ -1243,6 +1243,9 @@ CREATE TABLE IF NOT EXISTS task_runs (
     outcome             TEXT,
     -- outcome: completed | blocked | crashed | timed_out | spawn_failed |
     --          gave_up | reclaimed | (null while still running)
+    requester_required  INTEGER NOT NULL DEFAULT 0,
+    -- Set atomically when a scheduler claims the run, before workspace or
+    -- launcher work. Manual/non-dispatched claims retain the legacy default.
     summary             TEXT,
     metadata            TEXT,
     error               TEXT
@@ -2393,6 +2396,17 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         "ON task_events(run_id, id)"
     )
 
+    run_cols = {
+        row["name"] for row in conn.execute("PRAGMA table_info(task_runs)")
+    }
+    if run_cols and "requester_required" not in run_cols:
+        _add_column_if_missing(
+            conn,
+            "task_runs",
+            "requester_required",
+            "requester_required INTEGER NOT NULL DEFAULT 0",
+        )
+
     notify_table_exists = conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='kanban_notify_subs'"
     ).fetchone() is not None
@@ -2516,8 +2530,9 @@ _REBUILD_SPECS = {
         " status TEXT NOT NULL, claim_lock TEXT, claim_expires INTEGER,"
         " worker_pid INTEGER, max_runtime_seconds INTEGER,"
         " last_heartbeat_at INTEGER, started_at INTEGER NOT NULL,"
-        " ended_at INTEGER, outcome TEXT, summary TEXT, metadata TEXT,"
-        " error TEXT)",
+        " ended_at INTEGER, outcome TEXT,"
+        " requester_required INTEGER NOT NULL DEFAULT 0,"
+        " summary TEXT, metadata TEXT, error TEXT)",
         (
             "CREATE INDEX idx_runs_task ON task_runs(task_id, started_at)",
             "CREATE INDEX idx_runs_status ON task_runs(status)",
@@ -3928,6 +3943,7 @@ def claim_task(
     *,
     ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
+    requester_required: bool = False,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -4015,8 +4031,8 @@ def claim_task(
             INSERT INTO task_runs (
                 task_id, profile, step_key, status,
                 claim_lock, claim_expires, max_runtime_seconds,
-                started_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+                requester_required, started_at
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -4025,6 +4041,7 @@ def claim_task(
                 lock,
                 expires,
                 trow["max_runtime_seconds"] if trow else None,
+                1 if requester_required else 0,
                 now,
             ),
         )
@@ -4055,6 +4072,7 @@ def claim_review_task(
     *,
     ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None,
+    requester_required: bool = False,
 ) -> Optional[Task]:
     """Atomically transition ``review -> running``.
 
@@ -4097,8 +4115,8 @@ def claim_review_task(
             INSERT INTO task_runs (
                 task_id, profile, step_key, status,
                 claim_lock, claim_expires, max_runtime_seconds,
-                started_at
-            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+                requester_required, started_at
+            ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -4107,6 +4125,7 @@ def claim_review_task(
                 lock,
                 expires,
                 trow["max_runtime_seconds"] if trow else None,
+                1 if requester_required else 0,
                 now,
             ),
         )
@@ -8239,7 +8258,12 @@ def _dispatch_once_locked(
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
             continue
-        claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
+        claimed = claim_task(
+            conn,
+            row["id"],
+            ttl_seconds=ttl_seconds,
+            requester_required=True,
+        )
         if claimed is None:
             continue
         try:
@@ -8344,7 +8368,12 @@ def _dispatch_once_locked(
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
             continue
-        claimed = claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
+        claimed = claim_review_task(
+            conn,
+            row["id"],
+            ttl_seconds=ttl_seconds,
+            requester_required=True,
+        )
         if claimed is None:
             continue
         try:
