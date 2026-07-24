@@ -648,6 +648,26 @@ def _apply_profile_override() -> None:
 
 _apply_profile_override()
 
+# Dispatcher workers receive a one-use requester bootstrap over anonymous
+# stdin. Consume it before any CLI path can read stdin or import worker tools;
+# a malformed/replayed/expired launch fails closed without exposing the token.
+from hermes_cli.kanban_requester import (
+    BOOTSTRAP_ENV as _KANBAN_BOOTSTRAP_ENV,
+    BOOTSTRAP_STDIN_V1 as _KANBAN_BOOTSTRAP_STDIN_V1,
+    RequesterCapabilityError as _RequesterCapabilityError,
+    consume_requester_bootstrap_from_stdin as _consume_kanban_requester,
+)
+
+if os.environ.get(_KANBAN_BOOTSTRAP_ENV) == _KANBAN_BOOTSTRAP_STDIN_V1:
+    try:
+        _consume_kanban_requester()
+    except _RequesterCapabilityError as _requester_exc:
+        print(
+            f"Error: Kanban requester bootstrap refused: {_requester_exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(78) from _requester_exc
+
 # Load .env from ~/.hermes/.env first, then project root as dev fallback.
 # User-managed env files should override stale shell exports on restart.
 from hermes_cli.config import get_hermes_home

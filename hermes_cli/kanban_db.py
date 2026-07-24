@@ -1248,6 +1248,25 @@ CREATE TABLE IF NOT EXISTS task_runs (
     error               TEXT
 );
 
+-- One-use dispatcher -> worker requester bootstrap. Only a SHA-256 hash of
+-- the random token is persisted; the raw token crosses the process boundary
+-- through the child's anonymous stdin pipe. Rows are deleted whenever their
+-- run reaches a terminal/reclaimed state.
+CREATE TABLE IF NOT EXISTS run_requester_capabilities (
+    run_id                INTEGER PRIMARY KEY,
+    task_id               TEXT NOT NULL,
+    profile               TEXT NOT NULL,
+    claim_lock            TEXT NOT NULL,
+    token_hash            TEXT NOT NULL,
+    db_path               TEXT NOT NULL,
+    board                 TEXT NOT NULL,
+    bootstrap_expires_at  INTEGER NOT NULL,
+    worker_pid            INTEGER,
+    worker_start_time     INTEGER,
+    created_at            INTEGER NOT NULL,
+    consumed_at           INTEGER
+);
+
 -- Files attached to a task (PDFs, images, source documents). The blob
 -- lives on disk under ``attachments_root(board)/<task_id>/<stored_name>``;
 -- this row carries metadata + the absolute ``stored_path`` so the
@@ -3706,6 +3725,9 @@ def _end_run(
     conn.execute(
         "UPDATE tasks SET current_run_id = NULL WHERE id = ?", (task_id,),
     )
+    conn.execute(
+        "DELETE FROM run_requester_capabilities WHERE run_id = ?", (run_id,),
+    )
     return run_id
 
 
@@ -3950,6 +3972,7 @@ def claim_task(
             (task_id,),
         ).fetchone()
         if stale and stale["current_run_id"]:
+            stale_run_id = int(stale["current_run_id"])
             conn.execute(
                 """
                 UPDATE task_runs
@@ -3959,7 +3982,11 @@ def claim_task(
                        claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
                  WHERE id = ? AND ended_at IS NULL
                 """,
-                (now, int(stale["current_run_id"])),
+                (now, stale_run_id),
+            )
+            conn.execute(
+                "DELETE FROM run_requester_capabilities WHERE run_id = ?",
+                (stale_run_id,),
             )
         cur = conn.execute(
             """
@@ -5595,6 +5622,7 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id,),
         ).fetchone()
         if stale and stale["current_run_id"]:
+            stale_run_id = int(stale["current_run_id"])
             conn.execute(
                 """
                 UPDATE task_runs
@@ -5604,7 +5632,11 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                        claim_lock = NULL, claim_expires = NULL, worker_pid = NULL
                  WHERE id = ? AND ended_at IS NULL
                 """,
-                (now, int(stale["current_run_id"])),
+                (now, stale_run_id),
+            )
+            conn.execute(
+                "DELETE FROM run_requester_capabilities WHERE run_id = ?",
+                (stale_run_id,),
             )
         # Re-gate on parent completion before flipping 'blocked' back to
         # 'ready'. Unconditionally setting status='ready' here bypasses the
@@ -6004,6 +6036,9 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
+        conn.execute(
+            "DELETE FROM run_requester_capabilities WHERE task_id = ?", (task_id,)
+        )
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
@@ -6027,6 +6062,9 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
+        conn.execute(
+            "DELETE FROM run_requester_capabilities WHERE task_id = ?", (task_id,)
+        )
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
     recompute_ready(conn)
@@ -6664,6 +6702,13 @@ def _pid_alive(pid: Optional[int]) -> bool:
             # If the secondary probe fails, keep the kill(0) answer.
             pass
     return True
+
+
+def _process_start_time(pid: int) -> Optional[int]:
+    """Return a PID-reuse fingerprint for requester/run binding."""
+    from hermes_cli.kanban_requester import _process_start_time as resolve_start_time
+
+    return resolve_start_time(pid)
 
 
 def _terminate_reclaimed_worker(
@@ -7628,6 +7673,18 @@ def _set_worker_pid(conn: sqlite3.Connection, task_id: str, pid: int) -> None:
     the drawer.
     """
     with write_txn(conn):
+        existing = conn.execute(
+            "SELECT t.worker_pid AS task_pid, r.worker_pid AS run_pid "
+            "FROM tasks t LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.id = ?",
+            (task_id,),
+        ).fetchone()
+        if (
+            existing is not None
+            and existing["task_pid"] == int(pid)
+            and existing["run_pid"] == int(pid)
+        ):
+            return
         conn.execute(
             "UPDATE tasks SET worker_pid = ? WHERE id = ?",
             (int(pid), task_id),
@@ -8208,16 +8265,29 @@ def _dispatch_once_locked(
         try:
             # Back-compat: older spawn_fn signatures accept only
             # (task, workspace). Test stubs in the suite rely on that.
-            # Introspect the callable and pass `board` only when supported.
+            # Introspect the callable and pass only supported launch context.
             import inspect
             try:
                 sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
-                    pid = _spawn(claimed, str(workspace), board=board)
-                else:
-                    pid = _spawn(claimed, str(workspace))
             except (TypeError, ValueError):
-                pid = _spawn(claimed, str(workspace))
+                sig = None
+            spawn_kwargs: dict[str, Any] = {}
+            if sig is not None:
+                if "board" in sig.parameters:
+                    spawn_kwargs["board"] = board
+                if "requester_bootstrap" in sig.parameters:
+                    from hermes_cli.kanban_requester import _prepare_requester_bootstrap
+
+                    db_row = conn.execute("PRAGMA database_list").fetchone()
+                    if db_row is None or not db_row[2]:
+                        raise RuntimeError("could not bind requester to board database")
+                    spawn_kwargs["requester_bootstrap"] = _prepare_requester_bootstrap(
+                        conn,
+                        claimed,
+                        db_path=Path(str(db_row[2])),
+                        board=_normalize_board_slug(board) or get_current_board(),
+                    )
+            pid = _spawn(claimed, str(workspace), **spawn_kwargs)
             if pid:
                 _set_worker_pid(conn, claimed.id, int(pid))
             # NOTE: we intentionally do NOT reset consecutive_failures
@@ -8307,12 +8377,25 @@ def _dispatch_once_locked(
             import inspect
             try:
                 sig = inspect.signature(_spawn)
-                if "board" in sig.parameters:
-                    pid = _spawn(claimed, str(workspace), board=board)
-                else:
-                    pid = _spawn(claimed, str(workspace))
             except (TypeError, ValueError):
-                pid = _spawn(claimed, str(workspace))
+                sig = None
+            spawn_kwargs: dict[str, Any] = {}
+            if sig is not None:
+                if "board" in sig.parameters:
+                    spawn_kwargs["board"] = board
+                if "requester_bootstrap" in sig.parameters:
+                    from hermes_cli.kanban_requester import _prepare_requester_bootstrap
+
+                    db_row = conn.execute("PRAGMA database_list").fetchone()
+                    if db_row is None or not db_row[2]:
+                        raise RuntimeError("could not bind requester to board database")
+                    spawn_kwargs["requester_bootstrap"] = _prepare_requester_bootstrap(
+                        conn,
+                        claimed,
+                        db_path=Path(str(db_row[2])),
+                        board=_normalize_board_slug(board) or get_current_board(),
+                    )
+            pid = _spawn(claimed, str(workspace), **spawn_kwargs)
             if pid:
                 _set_worker_pid(conn, claimed.id, int(pid))
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
@@ -8594,6 +8677,7 @@ def _default_spawn(
     workspace: str,
     *,
     board: Optional[str] = None,
+    requester_bootstrap: Optional[Any] = None,
 ) -> Optional[int]:
     """Fire-and-forget ``hermes -p <profile> chat -q ...`` subprocess.
 
@@ -8660,6 +8744,10 @@ def _default_spawn(
         env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
     if task.claim_lock:
         env["HERMES_KANBAN_CLAIM_LOCK"] = task.claim_lock
+    if requester_bootstrap is not None:
+        from hermes_cli.kanban_requester import BOOTSTRAP_ENV, BOOTSTRAP_STDIN_V1
+
+        env[BOOTSTRAP_ENV] = BOOTSTRAP_STDIN_V1
     # Goal-loop mode: the worker reads these and wraps its run in the
     # Ralph-style /goal judge loop (see cli.py quiet-mode path). Only set
     # when enabled so non-goal tasks keep a clean env.
@@ -8763,7 +8851,7 @@ def _default_spawn(
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,
             cwd=workspace if os.path.isdir(workspace) else None,
-            stdin=subprocess.DEVNULL,
+            stdin=(subprocess.PIPE if requester_bootstrap is not None else subprocess.DEVNULL),
             stdout=log_f,
             stderr=subprocess.STDOUT,
             env=env,
@@ -8776,6 +8864,61 @@ def _default_spawn(
             "`hermes` executable not found on PATH. "
             "Install Hermes Agent or activate its venv before running the kanban dispatcher."
         )
+    if requester_bootstrap is not None:
+        try:
+            worker_start_time = _process_start_time(proc.pid)
+            if worker_start_time is None:
+                raise RuntimeError("worker process start identity is unavailable")
+            cap_conn = connect(db_path=Path(requester_bootstrap.db_path))
+            try:
+                # Persist the worker PID before making the token readable. The
+                # dispatch loop's later call is idempotent.
+                _set_worker_pid(cap_conn, task.id, proc.pid)
+                from hermes_cli.kanban_requester import _activate_requester_bootstrap
+
+                _activate_requester_bootstrap(
+                    cap_conn,
+                    requester_bootstrap,
+                    worker_pid=proc.pid,
+                    worker_start_time=worker_start_time,
+                )
+            finally:
+                cap_conn.close()
+            if proc.stdin is None:
+                raise RuntimeError("worker requester bootstrap pipe is unavailable")
+            proc.stdin.write(
+                requester_bootstrap.frame(
+                    worker_pid=proc.pid,
+                    worker_start_time=worker_start_time,
+                )
+            )
+            proc.stdin.flush()
+            proc.stdin.close()
+        except Exception as exc:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                cleanup_conn = connect(db_path=Path(requester_bootstrap.db_path))
+                try:
+                    cleanup_conn.execute(
+                        "DELETE FROM run_requester_capabilities "
+                        "WHERE run_id = ? AND consumed_at IS NULL",
+                        (requester_bootstrap.run_id,),
+                    )
+                finally:
+                    cleanup_conn.close()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"failed to activate worker requester capability: {exc}"
+            ) from exc
     # NOTE: we intentionally do NOT close log_f here — we want Popen's
     # child process to keep writing after this function returns.  The
     # handle is kept alive by the child's inheritance.  The parent's

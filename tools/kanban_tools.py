@@ -31,10 +31,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any, Optional
 
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
+from hermes_cli.kanban_requester import RequesterCapabilityError
 from tools.registry import registry, tool_error
 from hermes_cli.config import cfg_get, load_config
 
@@ -105,16 +107,19 @@ def _default_task_id(arg: Optional[str]) -> Optional[str]:
     return env_tid or None
 
 
-def _worker_run_id(task_id: str) -> Optional[int]:
-    """Return this worker's dispatcher run id when it is scoped to task_id."""
+def _legacy_worker_run_guard(task_id: str) -> Optional[int]:
+    """Return the legacy env run id as a rejection-only stale-run guard.
+
+    This value never grants requester authority. Authenticated dispatched
+    runs use the private capability; retaining this guard prevents older or
+    custom workers from accidentally completing a replacement run.
+    """
     if os.environ.get("HERMES_KANBAN_TASK") != task_id:
         return None
     raw = os.environ.get("HERMES_KANBAN_RUN_ID")
-    if not raw:
-        return None
     try:
-        return int(raw)
-    except ValueError:
+        return int(raw) if raw else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -179,6 +184,39 @@ def _connect(board: Optional[str] = None):
     return kb, kb.connect(board=board)
 
 
+def _connect_run_bound(board: Optional[str] = None):
+    """Connect run transitions to the privately bound board when present."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_requester import current_requester_binding
+
+    identity = current_requester_binding()
+    if identity is None:
+        return kb, kb.connect(board=board)
+    if board is not None and str(board) != identity.board:
+        from hermes_cli.kanban_requester import RequesterCapabilityError
+
+        raise RequesterCapabilityError("requester board binding mismatch")
+    return kb, kb.connect(db_path=Path(identity.db_path))
+
+
+def _authorize_run_bound(kb, conn, task_id: str, board: Optional[str] = None):
+    """Return trusted run identity, or ``None`` for non-dispatched contexts."""
+    from hermes_cli.kanban_requester import (
+        current_requester_binding,
+        require_requester_for_run,
+        run_requires_requester,
+    )
+
+    current = current_requester_binding()
+    if current is not None or run_requires_requester(conn, task_id):
+        return require_requester_for_run(
+            conn,
+            task_id,
+            requested_board=str(board) if board is not None else None,
+        )
+    return None
+
+
 _GOAL_MODE_BLOCK_ALLOWED_KINDS = frozenset({"dependency", "needs_input"})
 
 
@@ -229,21 +267,16 @@ _auto_heartbeat_last_attempt: float = 0.0
 
 
 def heartbeat_current_worker_from_env() -> bool:
-    """Best-effort: extend the kanban claim + bump board heartbeat for the
-    current dispatcher-spawned worker, using identity from env vars.
+    """Best-effort: extend the current authenticated worker's claim.
 
     Returns True if a write was attempted (whether or not it succeeded);
     False if the call was skipped (not a kanban worker, rate-limited, or
     swallowed exception). The boolean is informational — callers should
     not branch on it.
 
-    Identity comes from:
-      * ``HERMES_KANBAN_TASK`` — task id (required; absence means no-op)
-      * ``HERMES_KANBAN_RUN_ID`` — pins the run row so we don't heartbeat
-        a stale run that may have already been reclaimed
-      * ``HERMES_KANBAN_CLAIM_LOCK`` — claim lock for ``heartbeat_claim``;
-        falls back to the default ``_claimer_id()`` for locally-driven
-        workers that never went through the dispatcher path
+    ``HERMES_KANBAN_TASK`` remains the no-op/routing hint. A dispatched run's
+    run id and claim lock come only from its privately consumed requester
+    capability, never from forgeable environment values.
 
     Rate-limited via the module-level ``_auto_heartbeat_last_attempt``
     timestamp (monotonic clock); not thread-safe in the strict sense, but
@@ -259,19 +292,18 @@ def heartbeat_current_worker_from_env() -> bool:
         return False
     _auto_heartbeat_last_attempt = now
     try:
-        kb, conn = _connect()
+        kb, conn = _connect_run_bound()
         try:
-            claim_lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
+            identity = _authorize_run_bound(kb, conn, tid)
+            claim_lock = identity.claim_lock if identity is not None else None
             try:
                 kb.heartbeat_claim(conn, tid, claimer=claim_lock)
             except Exception:
                 logger.debug("auto-heartbeat: heartbeat_claim failed", exc_info=True)
-            run_id_raw = os.environ.get("HERMES_KANBAN_RUN_ID")
-            run_id: Optional[int]
-            try:
-                run_id = int(run_id_raw) if run_id_raw else None
-            except (TypeError, ValueError):
-                run_id = None
+            run_id = (
+                identity.run_id
+                if identity is not None else _legacy_worker_run_guard(tid)
+            )
             try:
                 kb.heartbeat_worker(conn, tid, note=None, expected_run_id=run_id)
             except Exception:
@@ -592,8 +624,9 @@ def _handle_complete(args: dict, **kw) -> str:
     metadata = _stamp_worker_session_metadata(tid, metadata)
     board = args.get("board")
     try:
-        kb, conn = _connect(board=board)
+        kb, conn = _connect_run_bound(board=board)
         try:
+            requester_identity = _authorize_run_bound(kb, conn, tid, board)
             # Goal-mode pre-completion judge gate (Issue #38367).
             # Prevent workers from bypassing the auxiliary judge by
             # calling kanban_complete before acceptance criteria are met.
@@ -635,7 +668,11 @@ def _handle_complete(args: dict, **kw) -> str:
                     conn, tid,
                     result=result, summary=summary, metadata=metadata,
                     created_cards=created_cards,
-                    expected_run_id=_worker_run_id(tid),
+                    expected_run_id=(
+                        requester_identity.run_id
+                        if requester_identity is not None
+                        else _legacy_worker_run_guard(tid)
+                    ),
                 )
             except kb.ArtifactPreservationError as artifact_err:
                 return tool_error(
@@ -672,7 +709,7 @@ def _handle_complete(args: dict, **kw) -> str:
             return _ok(task_id=tid, run_id=run.id if run else None)
         finally:
             conn.close()
-    except ValueError as e:
+    except (ValueError, RequesterCapabilityError) as e:
         return tool_error(f"kanban_complete: {e}")
     except Exception as e:
         logger.exception("kanban_complete failed")
@@ -696,7 +733,8 @@ def _handle_block(args: dict, **kw) -> str:
     kind = args.get("kind")
     board = args.get("board")
     try:
-        kb, conn = _connect(board=board)
+        kb, conn = _connect_run_bound(board=board)
+        requester_identity = _authorize_run_bound(kb, conn, tid, board)
         if kind is not None and kind not in kb.VALID_BLOCK_KINDS:
             conn.close()
             return tool_error(
@@ -731,7 +769,11 @@ def _handle_block(args: dict, **kw) -> str:
                 conn, tid,
                 reason=reason,
                 kind=kind,
-                expected_run_id=_worker_run_id(tid),
+                expected_run_id=(
+                    requester_identity.run_id
+                    if requester_identity is not None
+                    else _legacy_worker_run_guard(tid)
+                ),
             )
             if not ok:
                 return tool_error(
@@ -750,7 +792,7 @@ def _handle_block(args: dict, **kw) -> str:
             )
         finally:
             conn.close()
-    except ValueError as e:
+    except (ValueError, RequesterCapabilityError) as e:
         return tool_error(f"kanban_block: {e}")
     except Exception as e:
         logger.exception("kanban_block failed")
@@ -778,21 +820,26 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     note = args.get("note")
     board = args.get("board")
     try:
-        kb, conn = _connect(board=board)
+        kb, conn = _connect_run_bound(board=board)
         try:
-            # Extend the claim TTL first. The dispatcher pins
-            # HERMES_KANBAN_CLAIM_LOCK in the worker env at spawn time
-            # (see _default_spawn in kanban_db.py); falling back to the
-            # default _claimer_id() covers locally-driven workers that
-            # never went through the dispatcher path.
-            claim_lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK")
+            requester_identity = _authorize_run_bound(kb, conn, tid, board)
+            # Authenticate before extending ownership. A dispatched worker's
+            # claim lock and run id come only from the private capability.
+            claim_lock = (
+                requester_identity.claim_lock
+                if requester_identity is not None else None
+            )
             kb.heartbeat_claim(conn, tid, claimer=claim_lock)
 
             ok = kb.heartbeat_worker(
                 conn,
                 tid,
                 note=note,
-                expected_run_id=_worker_run_id(tid),
+                expected_run_id=(
+                    requester_identity.run_id
+                    if requester_identity is not None
+                    else _legacy_worker_run_guard(tid)
+                ),
             )
             if not ok:
                 return tool_error(
@@ -801,7 +848,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
             return _ok(task_id=tid)
         finally:
             conn.close()
-    except ValueError as e:
+    except (ValueError, RequesterCapabilityError) as e:
         return tool_error(f"kanban_heartbeat: {e}")
     except Exception as e:
         logger.exception("kanban_heartbeat failed")
